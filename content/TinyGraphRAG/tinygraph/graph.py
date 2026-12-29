@@ -29,6 +29,36 @@ class Node:
     similarity: float
 
 
+def _disambiguate_entities(entities, llm):
+    """Return ID remappings only within each group of namesakes."""
+    groups = defaultdict(list)
+    for entity in entities:
+        groups[entity["name"]].append(entity)
+
+    mapping = {}
+    for group in groups.values():
+        ids = {entity["entity id"] for entity in group}
+        if len(ids) < 2:
+            continue
+        # The prompt also contains literal JSON examples with braces.
+        prompt = ENTITY_DISAMBIGUATION.replace(
+            "{entities}", json.dumps(group, ensure_ascii=False)
+        )
+        tags = get_text_inside_tag(llm.predict(prompt), "transformation")
+        if not tags or tags[0].strip() == "None":
+            continue
+        try:
+            changes = json.loads(tags[0])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(changes, dict):
+            continue
+        for source, target in changes.items():
+            if source in ids and isinstance(target, str) and target in ids:
+                mapping[source] = target
+    return mapping
+
+
 class TinyGraph:
     """
     一个用于处理图数据库和语言模型的类。
@@ -281,52 +311,28 @@ class TinyGraph:
             f"{len(all_entities)} entities and {len(all_triplets)} triplets have been extracted."
         )
         # ================ Entity Disambiguation ================
-        entity_names = list(set(entity["name"] for entity in all_entities))
-
         if use_llm_deambiguation:
-            entity_id_mapping = {}
-            for name in entity_names:
-                same_name_entities = [
-                    entity for entity in all_entities if entity["name"] == name
-                ]
-                transform_text = self.llm.predict(
-                    ENTITY_DISAMBIGUATION.format(same_name_entities)
-                )
-                entity_id_mapping.update(
-                    get_text_inside_tag(transform_text, "transform")
-                )
+            entity_id_mapping = _disambiguate_entities(all_entities, self.llm)
         else:
             entity_id_mapping = {}
             for entity in all_entities:
-                entity_name = entity["name"]
-                if entity_name not in entity_id_mapping:
-                    entity_id_mapping[entity_name] = entity["entity id"]
+                entity_id_mapping.setdefault(entity["name"], entity["entity id"])
+
+        def resolve_id(name, entity_id):
+            key = entity_id if use_llm_deambiguation else name
+            return entity_id_mapping.get(key, entity_id)
 
         for entity in all_entities:
-            entity["entity id"] = entity_id_mapping.get(
-                entity["name"], entity["entity id"]
-            )
+            entity["entity id"] = resolve_id(entity["name"], entity["entity id"])
 
-        triplets_to_remove = [
-            triplet
-            for triplet in all_triplets
-            if entity_id_mapping.get(triplet["subject"], triplet["subject_id"]) is None
-            or entity_id_mapping.get(triplet["object"], triplet["object_id"]) is None
-        ]
-
-        updated_triplets = [
-            {
-                **triplet,
-                "subject_id": entity_id_mapping.get(
-                    triplet["subject"], triplet["subject_id"]
-                ),
-                "object_id": entity_id_mapping.get(
-                    triplet["object"], triplet["object_id"]
-                ),
-            }
-            for triplet in all_triplets
-            if triplet not in triplets_to_remove
-        ]
+        updated_triplets = []
+        for triplet in all_triplets:
+            subject_id = resolve_id(triplet["subject"], triplet["subject_id"])
+            object_id = resolve_id(triplet["object"], triplet["object_id"])
+            if subject_id is not None and object_id is not None:
+                updated_triplets.append(
+                    {**triplet, "subject_id": subject_id, "object_id": object_id}
+                )
         all_triplets = updated_triplets
 
         # ================ Merge Entities ================
